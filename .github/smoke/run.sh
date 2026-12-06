@@ -11,6 +11,8 @@ PKG=com.unlose.app
 mkdir -p "$OUT"
 LOG="$OUT/steps.txt"
 say() { echo "$*" | tee -a "$LOG"; }
+# Phase marks in the logcat: the lag report below splits the app's "lagwatch" lines by them.
+mark() { adb shell log -t SMOKE "phase $1" >/dev/null 2>&1; say "phase $1"; }
 
 MODE=${MODE:-full}   # full: everything; apps: onboarding + the app-folder scan only
 adb wait-for-device
@@ -139,7 +141,7 @@ PY
 }
 
 # ---- drive ----
-adb shell am start -W -n $PKG/.MainActivity | tail -1 | tee -a "$LOG"
+adb shell am start -W -n $PKG/.MainActivity --ez lagwatch true | tail -1 | tee -a "$LOG"
 shot 01_onboarding 8
 tap "Continue"; shot 02_onboarding 2
 tap "Continue"; shot 03_onboarding 2
@@ -148,6 +150,7 @@ if [ "$MODE" = full ]; then
 sleep 3
 shot 05_home 2
 tap "Start recovery"; shot 06_choice 2
+mark quick_scan
 tap "Scan for everything" 4 full
 shot 07_scanning 3
 sleep 20
@@ -168,10 +171,12 @@ adb shell input keyevent KEYCODE_BACK; sleep 2
 shot 15_home_after 2
 tap "Start recovery"; sleep 2
 tap "Deep"; sleep 1
+mark deep_scan
 tap "Scan for everything" 4 full
 sleep 30
 shot 16_deep_done
 tap "See what came back"; shot 17_deep_results 4
+mark tabs
 tap "Thumbnail"; shot 18_thumbs 3
 adb shell input keyevent KEYCODE_BACK; sleep 2
 tap "Restored" 4 exact; shot 19_restored_tab 4
@@ -229,7 +234,7 @@ if [ "$SDK" -ge 33 ]; then
     say "adb shell sees Android/data: $(adb shell ls /sdcard/Android/data 2>&1 | head -3 | tr '\n' ' ')"
     sleep 4
     adb shell am force-stop $PKG
-    adb shell am start -W -n $PKG/.MainActivity | tail -1 | tee -a "$LOG"
+    adb shell am start -W -n $PKG/.MainActivity --ez lagwatch true | tail -1 | tee -a "$LOG"
     sleep 5
     tap "Tools" 4 exact; sleep 1
     tap "Inside apps"; shot 31_apps 3
@@ -254,7 +259,7 @@ elif [ "$SDK" -ge 30 ]; then
   adb logcat -v time >> "$OUT/logcat_live.txt" 2>&1 &
   LOGCAT_PID=$!
   adb shell am force-stop $PKG
-  adb shell am start -W -n $PKG/.MainActivity | tail -1 | tee -a "$LOG"
+  adb shell am start -W -n $PKG/.MainActivity --ez lagwatch true | tail -1 | tee -a "$LOG"
   sleep 5
   tap "Tools" 4 exact; sleep 1
   tap "Inside apps"; shot 31_apps 3
@@ -263,6 +268,87 @@ elif [ "$SDK" -ge 30 ]; then
   tap "Allow" 4 full; sleep 3
   apps_scan
 fi
+# ---- stress: thousands of finds (a phone full of thumbnails, bin files and hidden copies). Flutter's UI runs on
+# the main thread, so the app (launched with "lagwatch") logs how late that thread answers; a scan or a grid of
+# previews must never hold it up (Play ANRs "Input dispatching timed out", 1.1.1/1.1.2). ----
+scanned() { grep -c "PhotosRecovery.*scan: apps=" "$OUT/logcat_live.txt" 2>/dev/null || echo 0; }
+wait_scan() {
+  local before=$1
+  for _ in $(seq 60); do
+    [ "$(scanned)" -gt "$before" ] && { sleep 6; return 0; }
+    sleep 3
+  done
+  say "scan did not finish in time"
+}
+fling() {
+  for _ in $(seq 10); do adb shell input swipe $((W / 2)) $((H * 3 / 4)) $((W / 2)) $((H / 4)) 60; sleep 0.4; done
+  for _ in $(seq 5); do adb shell input swipe $((W / 2)) $((H / 4)) $((W / 2)) $((H * 3 / 4)) 60; sleep 0.4; done
+}
+stress() {
+  local G
+  G=$(mktemp -d)
+  mkdir -p "$G/a" "$G/b" "$G/c"
+  ffmpeg -loglevel error -f lavfi -i testsrc=size=320x240:rate=25 -frames:v 4000 -q:v 6 "$G/a/t%05d.jpg"
+  ffmpeg -loglevel error -f lavfi -i testsrc2=size=640x480:rate=25 -frames:v 2000 -q:v 6 "$G/b/IMG_%05d.jpg"
+  ffmpeg -loglevel error -f lavfi -i mandelbrot=size=480x360:rate=25 -frames:v 2000 -q:v 6 "$G/c/p%05d.jpg"
+  adb push "$G/a" /sdcard/Pictures/.thumbnails >/dev/null
+  adb push "$G/b" /sdcard/Pictures/.trash >/dev/null
+  adb push "$G/c" /sdcard/Download/.stash >/dev/null
+  rm -rf "$G"
+  say "stress: seeded $(adb shell 'ls /sdcard/Pictures/.thumbnails /sdcard/Pictures/.trash /sdcard/Download/.stash | wc -l' | tr -d '\r') files"
+  adb shell am force-stop $PKG
+  adb shell am start -W -n $PKG/.MainActivity --ez lagwatch true | tail -1 | tee -a "$LOG"
+  sleep 6
+  tap "Start recovery"; sleep 2
+  local n
+  n=$(scanned)
+  mark stress_quick_scan
+  tap "Scan for everything" 4 full
+  sleep 4; shot 40_stress_scanning
+  wait_scan "$n"
+  shot 41_stress_scan_done
+  mark stress_quick_results
+  tap "See what came back"; sleep 3
+  fling; sleep 4; shot 42_stress_results
+  mark stress_idle
+  adb shell input keyevent KEYCODE_BACK; sleep 3
+  tap "Start recovery"; sleep 2
+  tap "Deep"; sleep 1
+  n=$(scanned)
+  mark stress_deep_scan
+  tap "Scan for everything" 4 full
+  sleep 4; shot 43_stress_deep_scanning
+  wait_scan "$n"
+  mark stress_deep_results
+  tap "See what came back"; sleep 3
+  fling; sleep 4; shot 44_stress_deep_results
+  mark end
+}
+alive && command -v ffmpeg >/dev/null && stress
+
+# Worst main-thread delay per phase, from the app's lagwatch lines (2 s windows, sampled every 50 ms).
+python3 - "$OUT/logcat_live.txt" > "$OUT/lag.txt" <<'PY'
+import re, sys
+phase, order, stats = 'start', ['start'], {}
+for line in open(sys.argv[1], encoding='utf-8', errors='ignore'):
+    m = re.search(r'SMOKE[^:]*: phase (\S+)', line)
+    if m:
+        phase = m.group(1)
+        if phase not in order: order.append(phase)
+        continue
+    m = re.search(r'lagwatch max=(\d+) n=(\d+) over100=(\d+) over500=(\d+)', line)
+    if m:
+        mx, n, o1, o5 = map(int, m.groups())
+        s = stats.setdefault(phase, [0, 0, 0, 0, 0])
+        s[0] = max(s[0], mx); s[1] += n; s[2] += o1; s[3] += o5; s[4] += 1
+print('phase                 worst_ms  samples  over100ms  over500ms')
+for p in order:
+    if p in stats:
+        s = stats[p]
+        print(f'{p:<20} {s[0]:>9} {s[1]:>8} {s[2]:>10} {s[3]:>10}')
+PY
+cat "$OUT/lag.txt" | tee -a "$LOG"
+
 adb shell ps -A | grep -i unlose | tee -a "$LOG"
 grep -E "PhotosRecovery" "$OUT/logcat_live.txt" | tail -12 >> "$LOG" || true
 
