@@ -195,6 +195,13 @@ for d in 1 2 3 4; do tap "$d" 2 exact; done; sleep 2
 shot 26_vault_open 2
 tap "Settings" 4 exact; shot 27_settings 3
 tap "Light"; shot 28_light 3
+# Send feedback sheet: open, type, close (never Send: that would post a note to the owner's inbox)
+for _ in 1 2 3; do adb shell input swipe 540 1800 540 500 250; sleep 1; done
+if tap "Send feedback"; then
+  shot 28b_feedback 2
+  adb shell input text "Smoke%stest%snote"; shot 28c_feedback_typed 1
+  adb shell input keyevent 4; sleep 1; adb shell input keyevent 4; shot 28d_feedback_closed 2
+fi
 
 fi
 
